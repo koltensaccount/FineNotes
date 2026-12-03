@@ -1,5 +1,9 @@
+import { equationBounds } from "../model/equation";
+import { paintEquation } from "../canvas/equation-paint";
 import { relinkDocument } from "../model/moved-files";
 import { renderClipPng } from "./clip-png";
+import { findBlockInDocument, resolveBlockBounds } from "../model/handwrite-block";
+import { startInlineHandwriteSession, getActiveInlineSession } from "./inline-handwrite";
 import { VIEW_TYPE_INK } from "../constants";
 import type { InkView } from "./ink-view";
 import { PdfBackdropCache } from "./pdf-backdrop";
@@ -58,6 +62,7 @@ interface CachedDoc {
 export class FineNotesEmbedManager {
   private pngRefreshPending = false;
   private pngRefreshRunning: Promise<void> | null = null;
+  private readonly pendingPngFiles = new Set<TFile>();
   private disposed = false;
   private sourceIndex: Promise<Map<string, string>> | null = null;
   private readonly docCache = new Map<string, CachedDoc>();
@@ -67,18 +72,23 @@ export class FineNotesEmbedManager {
   private readonly activeEmbedViews = new Set<FineNotesEmbedView>();
 
   /** Refresh theme-dependent PNGs, including notebooks that are not open. */
-  refreshPngEmbeds(): Promise<void> {
-    this.pngRefreshPending = true;
+  refreshPngEmbeds(file?: TFile): Promise<void> {
+    if (file) this.pendingPngFiles.add(file);
+    else this.pngRefreshPending = true;
     if (this.pngRefreshRunning) return this.pngRefreshRunning;
     this.pngRefreshRunning = (async () => {
-      while (this.pngRefreshPending && !this.disposed) {
+      while ((this.pngRefreshPending || this.pendingPngFiles.size > 0) && !this.disposed) {
+        const refreshAll = this.pngRefreshPending;
+        const files = refreshAll ? this.app.vault.getFiles() : [...this.pendingPngFiles];
         this.pngRefreshPending = false;
+        this.pendingPngFiles.clear();
         const themeMode = typeof document !== "undefined" && document.body?.classList.contains("theme-dark") ? "dark" : "light";
         const includeBackground = this.plugin.settings.embedBackground === true;
         const openViews = this.app.workspace.getLeavesOfType(VIEW_TYPE_INK).map(leaf => leaf.view as InkView);
         const openPaths = new Set(openViews.map(view => view.file?.path));
-        await Promise.all(openViews.map(view => view.updateClipsPng(true)));
-        for (const file of this.app.vault.getFiles()) {
+        const viewsToRefresh = refreshAll ? openViews : openViews.filter((view) => view.file && files.includes(view.file));
+        await Promise.all(viewsToRefresh.map((view) => view.updateClipsPng(true)));
+        for (const file of files) {
           if (this.disposed || this.pngRefreshPending) break;
           if (!this.plugin.isInkFile(file) || openPaths.has(file.path)) continue;
           try {
@@ -88,7 +98,7 @@ export class FineNotesEmbedManager {
             for (const page of doc.pages) {
               const geom = page.geometry ?? { width: 1024, height: 1366 };
               const assets = (page.clips ?? []).filter(clip => clip.imagePath).map(clip => ({
-                path: clip.imagePath!, bounds: clipCurrentBounds(page, clip), padding: 8,
+                path: clip.imagePath!, bounds: resolveBlockBounds(page, clip), padding: 8,
               }));
               if (page.pageEmbedPath) assets.push({path: page.pageEmbedPath, bounds: {minX: 0, minY: 0, maxX: geom.width, maxY: geom.height}, padding: 0});
               for (const asset of assets) {
@@ -117,8 +127,30 @@ export class FineNotesEmbedManager {
     return this.pngRefreshRunning;
   }
 
+  private pendingActivation: { filePath: string; blockId: string } | null = null;
+
+  queuePendingActivation(filePath: string, blockId: string): void {
+    this.pendingActivation = { filePath, blockId };
+  }
+
+  checkAndClearPendingActivation(filePath: string, subpath: string): boolean {
+    if (!this.pendingActivation) return false;
+    const cleanSub = subpath.replace(/^#?\^?/, "").trim();
+    const cleanTarget = this.pendingActivation.blockId.replace(/^#?\^?/, "").trim();
+    if (
+      this.pendingActivation.filePath === filePath &&
+      (cleanSub === cleanTarget ||
+        cleanSub === `block-${cleanTarget}` ||
+        `block-${cleanSub}` === cleanTarget)
+    ) {
+      this.pendingActivation = null;
+      return true;
+    }
+    return false;
+  }
+
   constructor(
-    private readonly plugin: GoodObsidianPlugin,
+    readonly plugin: GoodObsidianPlugin,
     private readonly app: App,
   ) {
     this.pdfCache = new PdfBackdropCache(app);
@@ -818,6 +850,7 @@ export class FineNotesEmbedView {
   private canvas: HTMLCanvasElement | null = null;
   private containerEl: HTMLElement | null = null;
   private isDestroyed = false;
+  private inlineBlockId: string | null = null;
 
   constructor(
     private readonly manager: FineNotesEmbedManager,
@@ -849,23 +882,51 @@ export class FineNotesEmbedView {
       },
     });
 
-    // Clicking anywhere on the embed navigates directly to the source notebook & region
+    // Clicking anywhere on the embed activates inline editing; Alt/Meta-click opens full notebook
     this.containerEl.addEventListener("click", (evt) => {
       evt.preventDefault();
       evt.stopPropagation();
-      const linkText = `${this.file.path}${this.subpath}`;
-      void this.app.workspace.openLinkText(linkText, this.sourcePath, false);
+      if (this.containerEl?.hasClass("finenotes-inline-active")) return;
+      if (evt.altKey || evt.metaKey || evt.ctrlKey) {
+        const linkText = `${this.file.path}${this.subpath}`;
+        void this.app.workspace.openLinkText(linkText, this.sourcePath, false);
+        return;
+      }
+      this.activateInlineEditing();
     });
 
     this.containerEl.addEventListener("keydown", (evt) => {
       if (evt.key === "Enter" || evt.key === " ") {
         evt.preventDefault();
-        const linkText = `${this.file.path}${this.subpath}`;
-        void this.app.workspace.openLinkText(linkText, this.sourcePath, false);
+        this.activateInlineEditing();
       }
     });
 
     await this.paintContent();
+
+    if (this.manager.checkAndClearPendingActivation(this.file.path, this.subpath)) {
+      this.activateInlineEditing();
+    }
+  }
+
+  private activateInlineEditing(): void {
+    if (this.isDestroyed || !this.containerEl) return;
+    if (!this.inlineBlockId) {
+      void this.app.workspace.openLinkText(`${this.file.path}${this.subpath}`, this.sourcePath, false);
+      return;
+    }
+    startInlineHandwriteSession({
+      plugin: this.manager.plugin,
+      app: this.app,
+      containerEl: this.containerEl,
+      notebookFile: this.file,
+      blockId: this.inlineBlockId,
+      sourcePath: this.sourcePath,
+      onClosed: () => {
+        if (!this.canvas?.isConnected) this.canvas = null;
+        void this.paintContent();
+      },
+    });
   }
 
   async refresh(): Promise<void> {
@@ -875,15 +936,21 @@ export class FineNotesEmbedView {
 
   destroy(): void {
     this.isDestroyed = true;
+    const session = getActiveInlineSession();
+    if (session && session.hostContainer === this.containerEl) {
+      void session.close(true);
+    }
     this.manager.unregisterActiveView(this);
     if(this.canvas) {this.canvas.width=0;this.canvas.height=0;}
     this.canvas=null;
+    this.containerEl = null;
   }
 
   private async paintContent(): Promise<void> {
-    if (!this.containerEl) return;
+    if (this.isDestroyed || !this.containerEl || this.containerEl.hasClass("finenotes-inline-active")) return;
     const doc = await this.manager.loadDocument(this.file);
-    if(this.isDestroyed || !this.containerEl?.isConnected) return;
+    if (this.isDestroyed || !this.containerEl?.isConnected || this.containerEl.hasClass("finenotes-inline-active")) return;
+    this.inlineBlockId = null;
     if (!doc || doc.pages.length === 0) {
       this.containerEl.empty();
       this.containerEl.createDiv({
@@ -901,15 +968,26 @@ export class FineNotesEmbedView {
 
     const sub = this.subpath.trim();
     if (sub.length > 0) {
-      // Check if it's a clip reference: #^clip-..., #clip=..., or #^...
-      const clipIdMatch = /^#?\^?(?:clip=)?([a-zA-Z0-9_-]+)/i.exec(sub);
-      if (clipIdMatch) {
-        const found = findClip(doc, clipIdMatch[1]);
-        if (found) {
-          clip = found.clip;
-          page = found.page;
-          pageIndex = found.pageIndex;
-          cropBounds = clipCurrentBounds(page, clip);
+      // First check if it's a dedicated block:
+      const blockFound = findBlockInDocument(doc, sub);
+      if (blockFound) {
+        clip = blockFound.clip;
+        page = blockFound.page;
+        pageIndex = blockFound.pageIndex;
+        cropBounds = resolveBlockBounds(page, clip);
+      }
+
+      if (!page) {
+        // Check if it's a legacy clip reference: #^clip-..., #clip=..., or #^...
+        const clipIdMatch = /^#?\^?(?:clip=)?([a-zA-Z0-9_-]+)/i.exec(sub);
+        if (clipIdMatch) {
+          const found = findClip(doc, clipIdMatch[1]);
+          if (found) {
+            clip = found.clip;
+            page = found.page;
+            pageIndex = found.pageIndex;
+            cropBounds = resolveBlockBounds(page, clip);
+          }
         }
       }
 
@@ -931,6 +1009,11 @@ export class FineNotesEmbedView {
     if (!page) {
       pageIndex = 0;
       page = doc.pages[0];
+    }
+
+    if (clip && page.id.startsWith("block-") && page.id === clip.id &&
+        page.clips?.length === 1 && page.clips[0].id === clip.id) {
+      this.inlineBlockId = clip.id;
     }
 
     // Default to whole page if no clip bounds
@@ -1028,6 +1111,10 @@ export class FineNotesEmbedView {
           drawPlacedCircuit(ctx, circuit);
         }
       }
+    }
+
+    for (const equation of page.equations ?? []) {
+      if (boundsIntersect(equationBounds(equation), cropBounds)) paintEquation(ctx, equation);
     }
 
     // 4. Text boxes
